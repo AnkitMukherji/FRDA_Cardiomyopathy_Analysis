@@ -933,7 +933,7 @@ run_wgcna_pipeline <- function(
   
   write.csv(gene_info, file.path(wgcna_dir, paste0("WGCNA_", run_name, "_gene_info_all.csv")), row.names = FALSE)
   
-  # Extract and save hub genes
+  # Extract and save hub genes (OwnModuleMembership > 0.85 and |GS.condition| > 0.30 or |GS.is_CMP| > 0.30)
   hub_genes <- gene_info |>
     filter(OwnModuleMembership > 0.85 & (abs(GS.is_CMP) > 0.30 | abs(GS.condition) > 0.30)) |>
     arrange(desc(OwnModuleMembership))
