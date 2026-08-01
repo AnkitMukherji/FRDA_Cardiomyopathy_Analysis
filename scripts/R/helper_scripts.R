@@ -22,6 +22,10 @@ gsea_enrichment_dir <- path_config$gsea_enrichment_dir
 gsea_enrichment_bubble_plots <- path_config$gsea_enrichment_bubble_plots
 gsea_enrichment_running_score_plots <- path_config$gsea_enrichment_running_score_plots
 
+# WGCNA
+wgcna_dir <- path_config$wgcna_dir
+wgcna_plots <- path_config$wgcna_plots
+
 dir_names <- c(
   qc_dir, 
   pca_blinded_to_design, 
@@ -33,7 +37,9 @@ dir_names <- c(
   go_enrichment_plots,
   gsea_enrichment_dir,
   gsea_enrichment_bubble_plots,
-  gsea_enrichment_running_score_plots
+  gsea_enrichment_running_score_plots,
+  wgcna_dir,
+  wgcna_plots
 )
 lapply(dir_names, function(dir_names){
   dir.create(dir_names, recursive = TRUE, showWarnings = FALSE)
@@ -613,4 +619,350 @@ run_multi_gsea <- function(
         message("Finished ", set_name)
     }
     return(GSEA_results)
+}
+
+# Enrichr enrich
+run_enrichr_analysis <- function(
+    gene_list_by_module, 
+    output_dir, 
+    plots_dir, 
+    run_name, 
+    dbs = c(
+      "ClinVar_2025",
+      "GWAS_Catalog_2025",
+      "GO_Biological_Process_2025",
+      "GO_Cellular_Component_2025",
+      "GO_Molecular_Function_2025",
+      "Reactome_Pathways_2024",
+      "WikiPathways_2024_Human",
+      "KEGG_2019_Human"
+    ),
+    fig_width = fig_width + 3,
+    fig_height = fig_height + 1,
+    fig_dpi = fig_dpi
+) {
+
+  suppressPackageStartupMessages({
+    library(enrichR)
+    library(ggplot2)
+    library(openxlsx)
+  })
+  
+  websiteLive <- getOption("enrichR.live")
+  if (!websiteLive) {
+    cat("Enrichr server is not reachable. Skipping Enrichr analysis.\n")
+    return(invisible(NULL))
+  }
+  
+  setEnrichrSite("Enrichr") # Human genes
+  
+  enrichr_results <- list()
+  
+  for (mod in names(gene_list_by_module)) {
+    genes_in_module <- gene_list_by_module[[mod]]
+    if (length(genes_in_module) < 5) {
+      cat("Module", mod, "has fewer than 5 genes. Skipping Enrichr.\n")
+      next
+    }
+    
+    cat("Running Enrichr for Module:", mod, "\n")
+    enrichr_enrich <- tryCatch({
+      enrichr(genes_in_module, dbs)
+    }, error = function(e) {
+      cat("Error running enrichr for module", mod, ":", e$message, "\n")
+      return(NULL)
+    })
+    
+    if (is.null(enrichr_enrich)) next
+    
+    for (db in names(enrichr_enrich)) {
+      df <- enrichr_enrich[[db]]
+      if (nrow(df) > 0 && any(df$Adjusted.P.value < 0.05)) {
+        sheet_key <- substr(paste0("M", mod, "_", db), 1, 31)
+        enrichr_results[[sheet_key]] <- df
+        
+        # Save enrichment plot
+        p <- plotEnrich(
+          df, 
+          showTerms = 20, 
+          y = "Count", 
+          orderBy = "P.value", 
+          title = paste0("Enrichr ", db, " - Module ", mod, " (", run_name, ")")
+        ) + theme_minimal()
+        
+        plot_file <- file.path(
+          plots_dir, 
+          paste0("Enrichr_", run_name, "_Mod_", mod, "_", gsub(" ", "_", tolower(db)), ".png")
+        )
+        ggsave(plot_file, plot = p, width = fig_width, height = fig_height, dpi = fig_dpi)
+      }
+    }
+  }
+  
+  if (length(enrichr_results) > 0) {
+    excel_path <- file.path(output_dir, paste0("WGCNA_", run_name, "_enrichr_all_modules.xlsx"))
+    write.xlsx(enrichr_results, excel_path, overwrite = TRUE)
+    cat("Enrichr results saved to:", excel_path, "\n")
+  } else {
+    cat("No significant Enrichr results found across modules.\n")
+  }
+}
+
+# Analysis: WGCNA
+run_wgcna_pipeline <- function(
+    expr_matrix, 
+    meta_df, 
+    wgcna_dir, 
+    wgcna_plots_dir, 
+    run_name,
+    fig_width,
+    fig_height,
+    fig_dpi,
+    save_bnet = TRUE) {
+  
+  suppressPackageStartupMessages({
+    library(ggplot2)
+    library(openxlsx)
+    library(tidyverse)
+    library(WGCNA)
+  })
+  
+  options(stringsAsFactors = FALSE)
+  enableWGCNAThreads()
+
+  dir.create(wgcna_dir, showWarnings = FALSE, recursive = TRUE)
+  dir.create(wgcna_plots_dir, showWarnings = FALSE, recursive = TRUE)
+  
+  cat("\n=========================================================================\n")
+  cat("STARTING WGCNA PIPELINE FOR RUN:", run_name, "\n")
+  cat("=========================================================================\n")
+  
+  # A. Filter to top 5,000 most variable genes (based on MAD)
+  cat("Filtering to top 5,000 most variable genes (MAD)...\n")
+  keep <- rowMeans(expr_matrix) > 5
+  expr_matrix <- expr_matrix[keep, ]
+  mads <- apply(expr_matrix, 1, mad)
+  select_genes <- order(mads, decreasing = TRUE)[1:min(5000, nrow(expr_matrix))]
+  expr_matrix_filtered <- expr_matrix[select_genes, ]
+  
+  # Transpose expression matrix for WGCNA (samples in rows, genes in columns)
+  datExpr <- t(expr_matrix_filtered)
+  cat("Filtered Expression Matrix Dimensions:", nrow(datExpr), "samples x", ncol(datExpr), "genes\n")
+  
+  # B. Run goodSamplesGenes check
+  gsg <- goodSamplesGenes(datExpr, verbose = 3)
+  if (!gsg$allOK) {
+    if (sum(!gsg$goodGenes) > 0)
+      printFlush(paste("Removing genes:", paste(colnames(datExpr)[!gsg$goodGenes], collapse = ", ")))
+    if (sum(!gsg$goodSamples) > 0)
+      printFlush(paste("Removing samples:", paste(rownames(datExpr)[!gsg$goodSamples], collapse = ", ")))
+    
+    datExpr <- datExpr[gsg$goodSamples, gsg$goodGenes]
+    meta_df <- meta_df[match(rownames(datExpr), meta_df$sample_id), ]
+  }
+  
+  # C. pickSoftThreshold
+  cat("Performing scale-free topology soft-thresholding analysis...\n")
+  powers <- c(1:10, seq(from = 12, to = 50, by = 2))
+  sft <- pickSoftThreshold(datExpr, powerVector = powers, verbose = 5, networkType = "signed")
+  
+  # Generate scale-free topology diagnostic plot
+  sft_plot_file <- file.path(wgcna_plots_dir, paste0("WGCNA_", run_name, "_scale_free_topology.png"))
+  png(sft_plot_file, width = (fig_width + 3) * fig_dpi, height = fig_height * fig_dpi, res = fig_dpi)
+  par(mfrow = c(1, 2))
+  cex1 <- 0.9
+  
+  # Fit plot
+  plot(sft$fitIndices$Power, -sign(sft$fitIndices$slope) * sft$fitIndices$SFT.R.sq,
+       xlab = "Soft Threshold (power)", ylab = "Scale Free Topology Model Fit, signed R^2", type = "n",
+       main = paste("Scale independence -", run_name))
+  text(sft$fitIndices$Power, -sign(sft$fitIndices$slope) * sft$fitIndices$SFT.R.sq,
+       labels = sft$fitIndices$Power, cex = cex1, col = "red")
+  abline(h = 0.85, col = "blue")
+  
+  # Mean connectivity plot
+  plot(sft$fitIndices$Power, sft$fitIndices$mean.k.,
+       xlab = "Soft Threshold (power)", ylab = "Mean Connectivity", type = "n",
+       main = paste("Mean connectivity -", run_name))
+  text(sft$fitIndices$Power, sft$fitIndices$mean.k.,
+       labels = sft$fitIndices$Power, cex = cex1, col = "red")
+  dev.off()
+  
+  # Determine power programmatically
+  idx <- which(sft$fitIndices$SFT.R.sq >= 0.85)
+  if (length(idx) > 0) {
+    power <- sft$fitIndices$Power[min(idx)]
+  } else {
+    idx <- which(sft$fitIndices$SFT.R.sq >= 0.80)
+    if (length(idx) > 0) {
+      power <- sft$fitIndices$Power[min(idx)]
+    } else {
+      power <- 12 # WGCNA default signed power for N < 130 samples
+      cat("SFT fit did not reach 0.80. Falling back to default power:", power, "\n")
+    }
+  }
+  cat("Selected soft-thresholding power:", power, "\n")
+  
+  # D. blockwiseModules detection
+  cat("Constructing network and detecting co-expression modules...\n")
+  bnet <- blockwiseModules(
+    datExpr,
+    power = min(power, 29),
+    networkType = "signed",
+    TOMType = "signed",
+    minModuleSize = 50,
+    mergeCutHeight = 0.20,
+    maxBlockSize = 6000,
+    numericLabels = TRUE,  # 0 = grey
+    randomSeed = 1234,
+    saveTOMs = FALSE,
+    verbose = 3
+  )
+  
+  # Save the bnet object to avoid recomputing later
+  if (save_bnet) {
+    bnet_file <- file.path(wgcna_dir, paste0("WGCNA_", run_name, "_bnet.rds"))
+    saveRDS(bnet, bnet_file)
+    cat("Saved bnet network object to:", bnet_file, "\n")
+  }
+  
+  cat("Modules detected (numeric labels):\n")
+  print(table(bnet$colors))
+  
+  # Plot gene dendrogram
+  dendro_plot_file <- file.path(wgcna_plots_dir, paste0("WGCNA_", run_name, "_gene_dendrogram.png"))
+  png(dendro_plot_file, width = (fig_width + 1) * fig_dpi, height = (fig_height + 1) * fig_dpi, res = fig_dpi)
+  plotDendroAndColors(
+    bnet$dendrograms[[1]], 
+    labels2colors(bnet$colors[bnet$blockGenes[[1]]]),
+    "Module colors",
+    dendroLabels = FALSE, hang = 0.03,
+    addGuide = TRUE, guideHang = 0.05,
+    main = paste("Cluster Dendrogram & Modules -", run_name)
+  )
+  dev.off()
+  
+  # E. Relate Modules to Traits
+  cat("Correlating modules with trait matrix...\n")
+  meta_matched <- meta_df[match(rownames(datExpr), meta_df$sample_id), ]
+  
+  traits_df <- data.frame(
+    row.names = meta_matched$sample_id,
+    condition = as.numeric(meta_matched$condition == "Patient"),
+    is_CMP = as.numeric(meta_matched$cardiac_phenotype == "CMP"),
+    is_NCMP = as.numeric(meta_matched$cardiac_phenotype == "NCMP"),
+    sex = as.numeric(meta_matched$sex == "M"),
+    age = as.numeric(meta_matched$age),
+    LA = as.numeric(meta_matched$LA),
+    UA = as.numeric(meta_matched$UA)
+  )
+  
+  if ("day" %in% colnames(meta_matched) && length(unique(meta_matched$day)) > 1) {
+    traits_df$day <- as.numeric(meta_matched$day == "D52")
+  }
+  
+  MEs <- bnet$MEs
+  moduleTraitCor <- cor(MEs, traits_df, use = "pairwise.complete.obs")
+  moduleTraitPvalue <- corPvalueStudent(moduleTraitCor, nrow(datExpr))
+  
+  # Save Module-Trait Correlations and P-values
+  cor_df <- as.data.frame(moduleTraitCor) |> rownames_to_column("Module")
+  pval_df <- as.data.frame(moduleTraitPvalue) |> rownames_to_column("Module")
+  
+  write.csv(cor_df, file.path(wgcna_dir, paste0("WGCNA_", run_name, "_module_trait_correlations.csv")), row.names = FALSE)
+  write.csv(pval_df, file.path(wgcna_dir, paste0("WGCNA_", run_name, "_module_trait_pvalues.csv")), row.names = FALSE)
+  
+  # Plot Module-Trait relationship heatmap
+  heatmap_plot_file <- file.path(wgcna_plots_dir, paste0("WGCNA_", run_name, "_module_trait_relationships.png"))
+  png(heatmap_plot_file, width = (fig_width + 1) * fig_dpi, height = (fig_height + 3) * fig_dpi, res = fig_dpi)
+  
+  textMatrix <- paste(round(moduleTraitCor, 2), "\n(", signif(moduleTraitPvalue, 1), ")", sep = "")
+  dim(textMatrix) <- dim(moduleTraitCor)
+  
+  par(mar = c(6, 8.5, 3, 3))
+  labeledHeatmap(
+    Matrix = moduleTraitCor,
+    xLabels = colnames(traits_df),
+    yLabels = colnames(MEs),
+    ySymbols = colnames(MEs),
+    colorLabels = FALSE,
+    colors = blueWhiteRed(50),
+    textMatrix = textMatrix,
+    setStdMargins = FALSE,
+    cex.text = 0.55,
+    zlim = c(-1, 1),
+    main = paste("Module-Trait Relationships -", run_name)
+  )
+  dev.off()
+  
+  # F. Gene Significance and Module Membership
+  cat("Calculating Gene Significance (GS) and Module Membership (MM)...\n")
+  geneModuleMembership <- as.data.frame(cor(datExpr, MEs, use = "p"))
+  MMPvalue <- as.data.frame(corPvalueStudent(as.matrix(geneModuleMembership), nrow(datExpr)))
+  names(geneModuleMembership) <- paste("MM.", colnames(MEs), sep = "")
+  names(MMPvalue) <- paste("p.MM.", colnames(MEs), sep = "")
+  
+  GS_list <- list()
+  GSP_list <- list()
+  for (trait in colnames(traits_df)) {
+    trait_vec <- traits_df[[trait]]
+    geneTraitSignificance <- as.data.frame(cor(datExpr, trait_vec, use = "pairwise.complete.obs"))
+    GSP <- as.data.frame(corPvalueStudent(as.matrix(geneTraitSignificance), nrow(datExpr)))
+    names(geneTraitSignificance) <- paste("GS.", trait, sep = "")
+    names(GSP) <- paste("p.GS.", trait, sep = "")
+    GS_list[[trait]] <- geneTraitSignificance
+    GSP_list[[trait]] <- GSP
+  }
+  GS_df <- do.call(cbind, GS_list)
+  GSP_df <- do.call(cbind, GSP_list)
+  
+  gene_info <- data.frame(
+    Gene = colnames(datExpr),
+    ModuleNumeric = bnet$colors,
+    stringsAsFactors = FALSE
+  )
+  gene_info <- cbind(gene_info, geneModuleMembership, MMPvalue, GS_df, GSP_df)
+  
+  own_MM <- sapply(1:nrow(gene_info), function(i) {
+    mod_num <- gene_info$ModuleNumeric[i]
+    if (mod_num == 0) return(0) # 0 is Grey
+    col_me <- paste0("MM.ME", mod_num)
+    if (col_me %in% colnames(gene_info)) return(gene_info[i, col_me]) else return(0)
+  })
+  gene_info$OwnModuleMembership <- own_MM
+  
+  write.csv(gene_info, file.path(wgcna_dir, paste0("WGCNA_", run_name, "_gene_info_all.csv")), row.names = FALSE)
+  
+  # Extract and save hub genes
+  hub_genes <- gene_info |>
+    filter(OwnModuleMembership > 0.85 & (abs(GS.is_CMP) > 0.30 | abs(GS.condition) > 0.30)) |>
+    arrange(desc(OwnModuleMembership))
+  
+  write.csv(hub_genes, file.path(wgcna_dir, paste0("WGCNA_", run_name, "_hub_genes.csv")), row.names = FALSE)
+  cat("Hub genes written:", nrow(hub_genes), "\n")
+  
+  # G. Enrichment Analyses for All Modules (Except Grey = 0)
+  all_modules <- setdiff(unique(bnet$colors), 0)
+  cat("Running enrichment for non-grey modules:", paste(all_modules, collapse = ", "), "\n")
+  
+  # Build named list of gene symbols for each module
+  gene_list_by_module <- lapply(all_modules, function(mod) {
+    gene_info$Gene[gene_info$ModuleNumeric == mod]
+  })
+  names(gene_list_by_module) <- as.character(all_modules)
+  
+  # Enrichr Analysis
+  cat("Executing Enrichr analysis...\n")
+  run_enrichr_analysis(
+    gene_list_by_module = gene_list_by_module,
+    output_dir = wgcna_dir,
+    plots_dir = wgcna_plots_dir,
+    run_name = run_name,
+    fig_width = fig_width,
+    fig_height = fig_height,
+    fig_dpi = fig_dpi
+  )
+  
+  cat("WGCNA PIPELINE COMPLETED FOR RUN:", run_name, "\n\n")
+  return(invisible(bnet))
 }
