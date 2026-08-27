@@ -221,5 +221,28 @@ pheatmap(
 )
 dev.off()
 
+# Expression level of FXN in each sample
+fxn_exp <- counts_samples_removed["FXN",] |> stack()
+colnames(fxn_exp) <- c("fxn_expression", "sample_id")
+
+fxn_exp <- merge.data.frame(x = fxn_exp, y = metadata_samples_removed, by = "sample_id")
+
+(fxn_exp_plot <- ggplot(fxn_exp, aes(x = reorder(sample_id, fxn_expression), y = fxn_expression)) +
+  geom_bar(stat = "identity") +
+  geom_hline(yintercept = 6.98, colour = "red") +
+  scale_y_continuous(expand = expansion(mult = 0.01)) +
+  facet_wrap(~cardiac_phenotype + day, scales = "free_x") +
+  theme(
+    axis.text.x = element_text(size = 9, angle = 90, hjust = 1, vjust = 0.5),
+    axis.text.y = element_text(size = 9),
+    axis.title = element_blank(),
+    strip.text = element_text(face = "bold", size = 12)
+  ))
+
+ggsave(
+  filename = file.path(marker_analysis_dir, "fxn_exp_across_samples.png"),
+  plot = fxn_exp_plot,device = "png", height = fig_height + 8, width = fig_width + 7, dpi = fig_dpi
+)
+
 write.csv(installed.packages(), "environment/R_packages.csv")
 yaml::write_yaml(devtools::session_info(), "environment/sessionInfo.yaml")
