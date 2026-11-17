@@ -4,6 +4,10 @@ A study-specific RNA-seq workflow for **human iPSC-derived cardiomyocytes at Day
 
 The biological focus is the relationship between FXN deficiency, cardiac maturation, and susceptibility to cardiomyopathy. The analysis connects sequencing QC with expression modeling, pathway interpretation, and co-expression networks.
 
+## Folder guides
+
+- [scripts](scripts/README.md)
+
 ## Workflow
 
 `Sequencing → read QC → alignment → gene counts → sample QC/PCA → maturation markers → differential expression → pathways → WGCNA`
