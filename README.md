@@ -40,4 +40,4 @@ The workflow writes processed expression objects, QC/PCA visualizations, differe
 
 Interpret disease and cardiac-phenotype contrasts alongside differentiation day, donor structure, and sequencing batch. Repeated donor measurements need an appropriate design; apparent maturation differences may affect disease contrasts. Enrichment and co-expression nominate candidate mechanisms rather than demonstrating them.
 
-Related project: [FRDA blood transcriptomics and non-coding RNA analysis](https://github.com/AnkitMukherji/FRDA_Analysis).
+Related project: [FRDA blood-transcriptomics study](https://github.com/AnkitMukherji/FRDA_Biomarker_Study_From_Blood_Transcriptomics) and [FXN isoform analysis](https://github.com/AnkitMukherji/Isoform-level-analysis-of-Friedreich-Ataxia).
